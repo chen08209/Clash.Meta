@@ -3,6 +3,8 @@ package outbound
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
 
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/loopback"
@@ -36,17 +38,39 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
 
 // ListenPacketContext implements C.ProxyAdapter
 func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
-	if err := d.loopBack.CheckPacketConn(metadata); err != nil {
+	source, err := d.loopBack.CheckedLocalPacketSource(metadata)
+	if err != nil {
 		return nil, err
 	}
 	if err := d.ResolveUDP(ctx, metadata); err != nil {
 		return nil, err
 	}
-	pc, err := dialer.NewDialer(d.DialOptions()...).ListenPacket(ctx, "udp", "", metadata.AddrPort())
+	listener := dialer.NewDialer(d.DialOptions()...)
+	pc, err := listenDirectUDP(ctx, source, metadata.AddrPort(), listener.ListenPacket)
 	if err != nil {
 		return nil, err
 	}
 	return d.loopBack.NewPacketConn(NewPacketConn(pc, d)), nil
+}
+
+func listenDirectUDP(ctx context.Context, source, destination netip.AddrPort, listen func(context.Context, string, string, netip.AddrPort) (net.PacketConn, error)) (net.PacketConn, error) {
+	const maxAttempts = 8
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := listen(ctx, "udp", "", destination)
+		if err != nil {
+			return nil, err
+		}
+		local, ok := conn.LocalAddr().(*net.UDPAddr)
+		if !source.IsValid() || !ok || local.Port != int(source.Port()) {
+			return conn, nil
+		}
+		// Keep the colliding port occupied while asking the kernel for a replacement.
+		defer conn.Close()
+	}
+	return nil, fmt.Errorf("%w: no alternate UDP port for %s", loopback.ErrReject, destination)
 }
 
 func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
